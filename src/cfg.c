@@ -212,6 +212,7 @@ static const struct _dictionary_line dictionary[] = {
   {"kafka_markers", cfg_key_print_markers},
   {"kafka_output", cfg_key_message_broker_output},
   {"kafka_avro_schema_registry", cfg_key_kafka_avro_schema_registry},
+  {"kafka_avro_schema_id", cfg_key_kafka_avro_schema_id},
   {"kafka_config_file", cfg_key_kafka_config_file},
   {"kafka_trigger_exec", cfg_key_sql_trigger_exec},
   {"kafka_trigger_exec_async", cfg_key_sql_trigger_exec_async},

@@ -184,6 +184,7 @@ struct configuration {
   char *kafka_avro_schema_topic;
   int kafka_avro_schema_refresh_time;
   char *kafka_avro_schema_registry;
+  int kafka_avro_schema_id;
   char *kafka_config_file;
   char *kafka_writer_id;
   int print_cache_entries;

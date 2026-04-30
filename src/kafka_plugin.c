@@ -32,6 +32,47 @@
 #error "--enable-kafka requires --enable-jansson"
 #endif
 
+static int p_kafka_encode_avro_with_schema_id(avro_value_t *avro_value, int schema_id, char **out_buf, size_t *out_len)
+{
+  char *payload_buf = NULL, *wire_buf = NULL;
+  avro_writer_t payload_writer;
+  size_t payload_len = 0;
+  u_int32_t schema_id_be = 0;
+
+  if (!avro_value || !out_buf || !out_len || schema_id <= 0) return ERR;
+
+  if (avro_value_sizeof(avro_value, &payload_len)) return ERR;
+
+  payload_buf = malloc(payload_len);
+  if (!payload_buf) return ERR;
+  memset(payload_buf, 0, payload_len);
+
+  payload_writer = avro_writer_memory(payload_buf, payload_len);
+  if (avro_value_write(payload_writer, avro_value)) {
+    avro_writer_free(payload_writer);
+    free(payload_buf);
+    return ERR;
+  }
+  avro_writer_free(payload_writer);
+
+  wire_buf = malloc(payload_len + 5);
+  if (!wire_buf) {
+    free(payload_buf);
+    return ERR;
+  }
+
+  wire_buf[0] = 0x00;
+  schema_id_be = htonl((u_int32_t) schema_id);
+  memcpy(&wire_buf[1], &schema_id_be, sizeof(schema_id_be));
+  memcpy(&wire_buf[5], payload_buf, payload_len);
+
+  free(payload_buf);
+  *out_buf = wire_buf;
+  *out_len = payload_len + 5;
+
+  return SUCCESS;
+}
+
 /* Functions */
 void kafka_plugin(int pipe_fd, struct configuration *cfgptr, void *ptr)
 {
@@ -124,6 +165,18 @@ void kafka_plugin(int pipe_fd, struct configuration *cfgptr, void *ptr)
       exit_gracefully(1);
 #endif
     }
+
+    if (config.kafka_avro_schema_id) {
+      if (config.sql_multi_values) {
+        Log(LOG_ERR, "ERROR ( %s/%s ): 'kafka_avro_schema_id' is not compatible with 'kafka_multi_values'. Exiting.\n", config.name, config.type);
+        exit_gracefully(1);
+      }
+
+      if (config.message_broker_output & PRINT_OUTPUT_AVRO_JSON) {
+        Log(LOG_ERR, "ERROR ( %s/%s ): 'kafka_avro_schema_id' is only compatible with 'avro_bin' output. Exiting.\n", config.name, config.type);
+        exit_gracefully(1);
+      }
+    }
 #endif
   }
 
@@ -213,25 +266,31 @@ void kafka_plugin(int pipe_fd, struct configuration *cfgptr, void *ptr)
       exit_gracefully(1);
     }
 
-    kafkap_kafka_host.sd_schema[AVRO_ACCT_DATA_SID] =
-      compose_avro_schema_registry_name_2(config.sql_table, FALSE,
-                                          p_avro_acct_schema, "acct", "data",
-                                          config.kafka_avro_schema_registry);
-    kafkap_kafka_host.sd_schema[AVRO_ACCT_INIT_SID] =
-      compose_avro_schema_registry_name_2(config.sql_table, FALSE,
-                                          p_avro_acct_init_schema, "acct", "init",
-                                          config.kafka_avro_schema_registry);
-    kafkap_kafka_host.sd_schema[AVRO_ACCT_CLOSE_SID] =
-      compose_avro_schema_registry_name_2(config.sql_table, FALSE,
-                                          p_avro_acct_close_schema, "acct", "close",
-                                          config.kafka_avro_schema_registry);
+    if (!config.kafka_avro_schema_id) {
+      kafkap_kafka_host.sd_schema[AVRO_ACCT_DATA_SID] =
+        compose_avro_schema_registry_name_2(config.sql_table, FALSE,
+                                            p_avro_acct_schema, "acct", "data",
+                                            config.kafka_avro_schema_registry);
+      kafkap_kafka_host.sd_schema[AVRO_ACCT_INIT_SID] =
+        compose_avro_schema_registry_name_2(config.sql_table, FALSE,
+                                            p_avro_acct_init_schema, "acct", "init",
+                                            config.kafka_avro_schema_registry);
+      kafkap_kafka_host.sd_schema[AVRO_ACCT_CLOSE_SID] =
+        compose_avro_schema_registry_name_2(config.sql_table, FALSE,
+                                            p_avro_acct_close_schema, "acct", "close",
+                                            config.kafka_avro_schema_registry);
 
-    if (!kafkap_kafka_host.sd_schema[AVRO_ACCT_DATA_SID] ||
-        !kafkap_kafka_host.sd_schema[AVRO_ACCT_INIT_SID] ||
-        !kafkap_kafka_host.sd_schema[AVRO_ACCT_CLOSE_SID]) {
-      Log(LOG_ERR, "ERROR ( %s/%s ): Failed to register schema information. Exiting.\n",
-          config.name, config.type);
-      exit_gracefully(1);
+      if (!kafkap_kafka_host.sd_schema[AVRO_ACCT_DATA_SID] ||
+          !kafkap_kafka_host.sd_schema[AVRO_ACCT_INIT_SID] ||
+          !kafkap_kafka_host.sd_schema[AVRO_ACCT_CLOSE_SID]) {
+        Log(LOG_ERR, "ERROR ( %s/%s ): Failed to register schema information. Exiting.\n",
+            config.name, config.type);
+        exit_gracefully(1);
+      }
+    }
+    else {
+      Log(LOG_INFO, "INFO ( %s/%s ): skipping schema registration and using configured kafka_avro_schema_id=%d.\n",
+          config.name, config.type, config.kafka_avro_schema_id);
     }
   }
 #endif
@@ -518,19 +577,21 @@ void kafka_cache_purge(struct chained_cache *queue[], int index, int safe_action
   else if ((config.message_broker_output & PRINT_OUTPUT_AVRO_BIN) ||
            (config.message_broker_output & PRINT_OUTPUT_AVRO_JSON)) {
 #ifdef WITH_AVRO
-    if (!config.avro_buffer_size) config.avro_buffer_size = LARGEBUFLEN;
+    if (!(config.message_broker_output & PRINT_OUTPUT_AVRO_BIN) || !config.kafka_avro_schema_id) {
+      if (!config.avro_buffer_size) config.avro_buffer_size = LARGEBUFLEN;
 
-    p_avro_buf = malloc(config.avro_buffer_size);
+      p_avro_buf = malloc(config.avro_buffer_size);
 
-    if (!p_avro_buf) {
-      Log(LOG_ERR, "ERROR ( %s/%s ): malloc() failed (p_avro_buf). Exiting ..\n", config.name, config.type);
-      exit_gracefully(1);
+      if (!p_avro_buf) {
+        Log(LOG_ERR, "ERROR ( %s/%s ): malloc() failed (p_avro_buf). Exiting ..\n", config.name, config.type);
+        exit_gracefully(1);
+      }
+      else {
+        memset(p_avro_buf, 0, config.avro_buffer_size);
+      }
     }
-    else {
-      memset(p_avro_buf, 0, config.avro_buffer_size);
-    }
 
-    if (config.message_broker_output & PRINT_OUTPUT_AVRO_BIN) {
+    if ((config.message_broker_output & PRINT_OUTPUT_AVRO_BIN) && !config.kafka_avro_schema_id) {
       p_avro_writer = avro_writer_memory(p_avro_buf, config.avro_buffer_size);
     }
 #endif
@@ -559,7 +620,14 @@ void kafka_cache_purge(struct chained_cache *queue[], int index, int safe_action
       avro_value_t p_avro_value = compose_avro_acct_init(config.name, writer_pid, p_avro_iface);
 
       if (config.message_broker_output & PRINT_OUTPUT_AVRO_BIN) {
-	if (!config.kafka_avro_schema_registry) {
+	if (config.kafka_avro_schema_id) {
+          if (p_kafka_encode_avro_with_schema_id(&p_avro_value, config.kafka_avro_schema_id, &p_avro_buf, &p_avro_len)) {
+            Log(LOG_ERR, "ERROR ( %s/%s ): kafka_cache_purge(): failed to encode %s with kafka_avro_schema_id=%d.\n",
+                config.name, config.type, "acct_init", config.kafka_avro_schema_id);
+            exit_gracefully(1);
+          }
+	}
+	else if (!config.kafka_avro_schema_registry) {
 	  p_avro_len = avro_writer_tell(p_avro_writer);
 	}
 #ifdef WITH_SERDES
@@ -577,7 +645,11 @@ void kafka_cache_purge(struct chained_cache *queue[], int index, int safe_action
 	}
 #endif
         ret = p_kafka_produce_data(&kafkap_kafka_host, p_avro_buf, p_avro_len);
-        if (!config.kafka_avro_schema_registry) avro_writer_reset(p_avro_writer);
+        if (config.kafka_avro_schema_id) {
+          free(p_avro_buf);
+          p_avro_buf = NULL;
+        }
+        else if (!config.kafka_avro_schema_registry) avro_writer_reset(p_avro_writer);
       }
       else if (config.message_broker_output & PRINT_OUTPUT_AVRO_JSON) {
 	char *p_avro_local_buf = write_avro_json_record_to_buf(p_avro_value);
@@ -655,7 +727,15 @@ void kafka_cache_purge(struct chained_cache *queue[], int index, int safe_action
 
         avro_value_sizeof(&p_avro_value, &p_avro_value_size);
 
-	if (!config.kafka_avro_schema_registry) {
+	if (config.kafka_avro_schema_id) {
+          if (p_kafka_encode_avro_with_schema_id(&p_avro_value, config.kafka_avro_schema_id, &p_avro_buf, &p_avro_len)) {
+            Log(LOG_ERR, "ERROR ( %s/%s ): kafka_cache_purge(): failed to encode %s with kafka_avro_schema_id=%d.\n",
+                config.name, config.type, "acct_data", config.kafka_avro_schema_id);
+            exit_gracefully(1);
+          }
+          mv_num++;
+	}
+	else if (!config.kafka_avro_schema_registry) {
 	  if (p_avro_value_size > config.avro_buffer_size) {
 	    Log(LOG_ERR, "ERROR ( %s/%s ): kafka_cache_purge(): avro_buffer_size too small (%u)\n", config.name, config.type, config.avro_buffer_size);
 	    exit_gracefully(1);
@@ -810,7 +890,11 @@ void kafka_cache_purge(struct chained_cache *queue[], int index, int safe_action
 
 	if (config.message_broker_output & PRINT_OUTPUT_AVRO_BIN) { 
 	  ret = p_kafka_produce_data(&kafkap_kafka_host, p_avro_buf, p_avro_len);
-	  if (!config.kafka_avro_schema_registry) avro_writer_reset(p_avro_writer);
+	  if (config.kafka_avro_schema_id) {
+            free(p_avro_buf);
+            p_avro_buf = NULL;
+          }
+	  else if (!config.kafka_avro_schema_registry) avro_writer_reset(p_avro_writer);
 	}
 	else if (config.message_broker_output & PRINT_OUTPUT_AVRO_JSON) {
 	  ret = p_kafka_produce_data(&kafkap_kafka_host, p_avro_buf, strlen(p_avro_buf));
@@ -885,7 +969,14 @@ void kafka_cache_purge(struct chained_cache *queue[], int index, int safe_action
       avro_value_t p_avro_value = compose_avro_acct_close(config.name, writer_pid, qn, saved_index, duration, p_avro_iface);
 
       if (config.message_broker_output & PRINT_OUTPUT_AVRO_BIN) {
-	if (!config.kafka_avro_schema_registry) {
+	if (config.kafka_avro_schema_id) {
+          if (p_kafka_encode_avro_with_schema_id(&p_avro_value, config.kafka_avro_schema_id, &p_avro_buf, &p_avro_len)) {
+            Log(LOG_ERR, "ERROR ( %s/%s ): kafka_cache_purge(): failed to encode %s with kafka_avro_schema_id=%d.\n",
+                config.name, config.type, "acct_close", config.kafka_avro_schema_id);
+            exit_gracefully(1);
+          }
+	}
+	else if (!config.kafka_avro_schema_registry) {
 	  p_avro_len = avro_writer_tell(p_avro_writer);
 	}
 #ifdef WITH_SERDES
@@ -903,7 +994,11 @@ void kafka_cache_purge(struct chained_cache *queue[], int index, int safe_action
 	}
 #endif
 	ret = p_kafka_produce_data(&kafkap_kafka_host, p_avro_buf, p_avro_len);
-	if (!config.kafka_avro_schema_registry) avro_writer_reset(p_avro_writer);
+	if (config.kafka_avro_schema_id) {
+          free(p_avro_buf);
+          p_avro_buf = NULL;
+        }
+	else if (!config.kafka_avro_schema_registry) avro_writer_reset(p_avro_writer);
       }
       else if (config.message_broker_output & PRINT_OUTPUT_AVRO_JSON) {
 	char *p_avro_local_buf = write_avro_json_record_to_buf(p_avro_value);

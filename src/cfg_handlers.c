@@ -2469,6 +2469,32 @@ int cfg_key_kafka_avro_schema_registry(char *filename, char *name, char *value_p
   return changes;
 }
 
+int cfg_key_kafka_avro_schema_id(char *filename, char *name, char *value_ptr)
+{
+  struct plugins_list_entry *list = plugins_list;
+  char *endptr = NULL;
+  unsigned long value = strtoul(value_ptr, &endptr, 10);
+  int changes = 0;
+
+  if (!value_ptr || !strlen(value_ptr) || (endptr && *endptr) || !value || value > INT_MAX) {
+    Log(LOG_WARNING, "WARN: [%s] 'kafka_avro_schema_id' has to be a positive integer.\n", filename);
+    return ERR;
+  }
+
+  if (!name) for (; list; list = list->next, changes++) list->cfg.kafka_avro_schema_id = value;
+  else {
+    for (; list; list = list->next) {
+      if (!strcmp(name, list->name)) {
+        list->cfg.kafka_avro_schema_id = value;
+        changes++;
+        break;
+      }
+    }
+  }
+
+  return changes;
+}
+
 int cfg_key_kafka_config_file(char *filename, char *name, char *value_ptr)
 {
   struct plugins_list_entry *list = plugins_list;
