@@ -1,0 +1,28 @@
+pcap: traffic-00.pcap
+
+time_factor: 1
+keep_open: false
+no_sync: false
+
+optimize:
+  threading: false
+  preload: false
+  network:
+    so_sndbuf: null
+    so_rcvbuf: null
+
+network:
+  map:
+  - src_ip:       138.187.0.13
+    repro_ip:     192.168.100.1
+
+  interface: null
+
+ipfix:
+  select:
+    udp:
+      dport:
+      - 9991
+  collector:
+    ip: localhost
+    port: 9991
